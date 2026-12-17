@@ -47,8 +47,12 @@ def _capturer_micro(secondes):
     # Repli (outil appelé hors de jarvis14, ex. test) : capture directe.
     import sounddevice as sd
     sr = 16000
+    micro = reglage("audio.micro", 1)
+    if isinstance(micro, list):                  # liste de preferences : 1er dispo
+        from jarvis14 import _resoudre_micro
+        micro = _resoudre_micro(micro)
     audio = sd.rec(int(secondes * sr), samplerate=sr, channels=1,
-                   dtype="float32", device=reglage("audio.micro", 1))
+                   dtype="float32", device=micro)
     sd.wait()
     return audio.reshape(-1), sr
 

@@ -8,6 +8,9 @@ ajouter_app (confirmation requise) qui ecrit dans config.yaml.
 """
 import os
 import re
+import subprocess
+import threading
+import time
 
 from core.config import definir, reglage
 from core.registre import outil
@@ -137,14 +140,15 @@ def router_ouverture_simple(phrase, piece=""):
     from tools.navigateur import est_demande_web
     if est_demande_web(cible):
         return "browser_open", {"url": cible}
+    # Une app configuree passe avant le garde-fou de navigation : « va sur
+    # WhatsApp » doit lancer l'appli installee, pas Astra ni le navigateur.
+    clef = _trouver(cible, _apps())
+    if clef is not None:
+        return "launch_app", {"nom": clef}
     if navigation_web:
         # « va sur YouTube » est une navigation claire ; « va dormir » n'est
         # certainement pas une demande de lancement d'application.
         return None
-
-    clef = _trouver(cible, _apps())
-    if clef is not None:
-        return "launch_app", {"nom": clef}
 
     utilitaire = _UTILITAIRES.get(cible)
     if utilitaire:
@@ -172,6 +176,58 @@ def _trouver(nom, apps):
     return None
 
 
+
+_CACHE_WINDOWS = {"apps": None, "date": 0.0}
+_VERROU_WINDOWS = threading.Lock()
+_DUREE_CACHE = 600  # secondes : une appli installee entre-temps est vue sous 10 min
+
+
+def _apps_windows():
+    """Applications installees sous Windows (menu Demarrer, Store compris).
+
+    Renvoie {nom affiche: cible lancable via os.startfile}. S'appuie sur
+    Get-StartApps, qui liste exactement ce que montre le menu Demarrer ; le
+    resultat est mis en cache pour ne pas relancer PowerShell a chaque demande.
+    """
+    with _VERROU_WINDOWS:
+        if (_CACHE_WINDOWS["apps"] is not None
+                and time.time() - _CACHE_WINDOWS["date"] < _DUREE_CACHE):
+            return _CACHE_WINDOWS["apps"]
+        apps = {}
+        try:
+            sortie = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                 "Get-StartApps | ForEach-Object { $_.Name + '|' + $_.AppID }"],
+                capture_output=True, text=True, encoding="utf-8",
+                timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            for ligne in sortie.splitlines():
+                nom, _, appid = ligne.strip().partition("|")
+                if nom and appid:
+                    apps[nom] = "shell:AppsFolder\\" + appid
+        except Exception:
+            apps = _CACHE_WINDOWS["apps"] or {}
+        _CACHE_WINDOWS.update(apps=apps, date=time.time())
+        return apps
+
+
+def _trouver_windows(nom):
+    """Cherche `nom` parmi les applis Windows : exact, puis debut, puis contenu."""
+    apps = _apps_windows()
+    cible = sans_accents(nom.strip()).lower()
+    if not cible:
+        return None
+    noms = {k: sans_accents(k).lower() for k in apps}
+    for regle in (lambda n: n == cible,
+                  lambda n: n.startswith(cible),
+                  lambda n: len(cible) >= 4 and cible in n):
+        trouves = sorted((k for k, n in noms.items() if regle(n)), key=len)
+        if trouves:
+            return trouves[0], apps[trouves[0]]
+    return None
+
+
 @outil(
     nom="launch_app",
     description="Lance une application ou un jeu configure (Borderlands, Spotify, "
@@ -195,6 +251,14 @@ def launch_app(nom: str) -> str:
     apps = _apps()
     clef = _trouver(nom, apps)
     if clef is None:
+        trouve = _trouver_windows(nom)
+        if trouve is not None:
+            nom_windows, cible_windows = trouve
+            try:
+                os.startfile(cible_windows)
+                return f"{nom_windows} lance."
+            except Exception as e:
+                return f"Impossible de lancer {nom_windows} : {e}"
         return (f"Je ne connais pas {nom}. Donne-moi son chemin d'installation, "
                 "ou son identifiant Steam (steam deux points slash slash rungameid "
                 "slash numero), et je l'ajouterai.")

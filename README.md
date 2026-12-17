@@ -1,3 +1,43 @@
+# My version of Jarvis (Eliezer Diasonama)
+
+> **Credit:** this is a fork of **[sosoj92/jarvis-assistant-vocal](https://github.com/sosoj92/jarvis-assistant-vocal)** (MIT license). The original assistant, its architecture and almost all of its code are the work of the original author. The full history of their commits is kept here. This section only describes **what I changed** on top of it. The original README follows below, in French.
+
+## Why I set it up
+
+I wanted a voice assistant in French that could actually do things on my laptop: open my apps, play music, answer questions, just by saying "Hey Jarvis". This open-source project was the closest to that, so I installed it on my Windows laptop (Lenovo IdeaPad Flex 5) with the help of Claude Code.
+
+## Why I changed it
+
+On my laptop, the original didn't work well for me: it was slow to answer, it often didn't hear "Hey Jarvis", and when I said "go to WhatsApp" it opened a website instead of the app I have installed. Part of that is because my laptop is not very powerful and my microphone is weak. So I changed the code to make it work on the machine I actually have.
+
+## What I changed
+
+All of this is in this repository's last commit, on top of the original code.
+
+| Change | Where | What it does |
+| --- | --- | --- |
+| Faster spoken answers | `jarvis14.py` | Long answers are cut into sentences. Jarvis starts speaking the first sentence while the next ones are still being prepared, instead of waiting for the whole answer. It also logs the delay between the end of my question and the first sound. |
+| Skip an extra AI call | `jarvis14.py` | For a simple one-step command (like "open WhatsApp"), the tool's result is used as the answer directly, saving about 1 second. |
+| Interrupt Jarvis | `jarvis14.py` | If I talk while Jarvis is speaking, it stops, and the first words I said are kept and added to my next question. It also filters out its own voice (echo). |
+| Weak microphone | `jarvis14.py`, `tools/musique.py` | Automatic volume boost (gain) so the wake word is heard on a quiet mic, and support for a list of preferred microphones (the first one available is used). |
+| A "talk" shortcut | `jarvis14.py` | A keyboard shortcut works like saying "Hey Jarvis". |
+| Open real installed apps | `tools/apps.py` | Jarvis reads the apps installed on Windows (Start menu and Store apps) and opens them, so "go to WhatsApp" opens the WhatsApp app, not a website. |
+| Bring the screen forward | `hud.py` | The visual screen (HUD) comes to the front when I say the wake word, and opens in its own Edge/Chrome window if it was closed. |
+| Speech recognition by OpenAI | `core/stt.py` (new) | Replaces the local speech engine, which was too heavy for my laptop, with OpenAI's transcription API. It includes a word list (WhatsApp, TikTok, Gmail, Spotify...) so app names are understood correctly. The key is read from the local config file, never written in the code. |
+| Microphone diagnostics | `scripts/diagnostic_micro.*`, `scripts/test_micro.*`, `scripts/maj_pilotes.ps1`, `MICROPHONE_FIX.md` (new) | Scripts to test the microphone and find why it's silent, plus a guide. The real cause on my laptop turned out to be the Lenovo F4 mute key muting both microphones. |
+| More reliable launcher | `lancer_jarvis.bat` | Uses the project's own Python first, so it starts correctly at Windows startup, then falls back to `uv`. |
+
+## What I learned
+
+- How a voice assistant works step by step: wake word, recording, speech-to-text, the AI's answer, text-to-speech.
+- How to make software faster by doing two things at once (preparing the next sentence while the first one plays).
+- How to debug a hardware problem methodically: the microphone "bug" was a mute key, not the code or the drivers.
+- How to adapt someone else's project to my own machine without breaking the original design.
+
+My settings file (`config.yaml`, with my API keys), my logs and my personal notes are not in this repository.
+
+---
+
 # 🤖 Jarvis — assistant vocal local
 
 *[English version](README.en.md)*

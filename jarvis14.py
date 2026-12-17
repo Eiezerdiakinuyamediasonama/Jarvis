@@ -265,6 +265,12 @@ _PROCESSUS_PAROLE = None
 _INTERRUPTION = threading.Event()
 _PARLE = threading.Event()   # vrai UNIQUEMENT pendant que Jarvis joue de l'audio :
                              # c'est la seule fenetre ou on ecoute une interruption.
+_TEXTE_EN_COURS = ""         # ce que Jarvis est en train de dire (filtre d'echo)
+_DEBUT_QUESTION = ""         # mots dits par-dessus Jarvis, prefixes a la question suivante
+_T_QUESTION = None           # instant de fin de ta phrase (mesure du delai ressenti)
+_PARLER = threading.Event()  # raccourci clavier "parler" : equivaut a dire "Hey Jarvis"
+_GAIN_MAX_REVEIL = float(config.reglage("wake_word.gain_max", 30))
+_GAIN = 1.0                  # gain auto applique au micro par lire_bloc
 _CAPTURE_MUSIQUE = threading.Event()   # vrai pendant la capture Shazam : la boucle de
                                        # surveillance lache alors flux (le micro est pris).
 _MICRO_MUET = threading.Event()        # vrai = wake word coupe (mute micro) : stream/call.
@@ -306,6 +312,10 @@ def _jouer_audio(audio, frequence):
     """Joue un tableau int16 mono sur le haut-parleur, interruptible."""
     if _INTERRUPTION.is_set():
         return
+    global _T_QUESTION
+    if _T_QUESTION is not None:      # delai ressenti : fin de ta phrase -> 1er son
+        LOG.info("latence 1er son %.2fs", time.monotonic() - _T_QUESTION)
+        _T_QUESTION = None
     sd.play(audio, samplerate=frequence, device=_haut_parleur())
     while not _INTERRUPTION.is_set():
         courant = sd.get_stream()
@@ -327,17 +337,72 @@ def dire(texte, interruptible=True):
         return                                          # la reponse s'affiche, pas de TTS.
     if _INTERRUPTION.is_set():
         return
+    global _TEXTE_EN_COURS
+    _TEXTE_EN_COURS = texte or ""
     from core.tts import tts
-    resultat = tts().synthetiser(texte)
-    if interruptible:
-        _PARLE.set()      # a partir d'ici Jarvis parle : on peut l'interrompre
+    fournisseur = tts()
+    morceaux = _decouper_phrases(texte)
+    if len(morceaux) <= 1:
+        resultat = fournisseur.synthetiser(texte)
+        if interruptible:
+            _PARLE.set()      # a partir d'ici Jarvis parle : on peut l'interrompre
+        try:
+            if resultat is not None:
+                _jouer_audio(*resultat)
+            else:
+                _dire_sapi(texte)
+        finally:
+            _PARLE.clear()    # fin de la parole : plus d'interruption possible
+        return
+
+    # Reponse longue : la 1re phrase part au haut-parleur des qu'elle est prete,
+    # les suivantes sont synthetisees pendant ce temps (un seul worker = ordre
+    # garanti). Evite d'attendre la synthese de tout le texte avant de parler.
+    from concurrent.futures import ThreadPoolExecutor
+    executeur = ThreadPoolExecutor(max_workers=1)
+    futurs = [executeur.submit(fournisseur.synthetiser, m) for m in morceaux]
     try:
-        if resultat is not None:
-            _jouer_audio(*resultat)
-        else:
-            _dire_sapi(texte)
+        premier = futurs[0].result()
+        if premier is None:
+            for f in futurs[1:]:
+                f.cancel()
+        if interruptible:
+            _PARLE.set()
+        try:
+            if premier is None:
+                _dire_sapi(texte)
+                return
+            for i, futur in enumerate(futurs):
+                if _INTERRUPTION.is_set():
+                    break
+                resultat = premier if i == 0 else futur.result()
+                if resultat is None:
+                    _dire_sapi(" ".join(morceaux[i:]))
+                    break
+                _jouer_audio(*resultat)
+        finally:
+            _PARLE.clear()
     finally:
-        _PARLE.clear()    # fin de la parole : plus d'interruption possible
+        executeur.shutdown(wait=False, cancel_futures=True)
+
+
+def _decouper_phrases(texte, taille=220):
+    """Coupe un texte en morceaux a prononcer : la 1re phrase seule (demarrage
+    rapide), puis des groupes de phrases d'environ `taille` caracteres."""
+    phrases = [p for p in re.split(r"(?<=[.!?…])\s+", (texte or "").strip()) if p]
+    if len(phrases) <= 1:
+        return phrases
+    morceaux = [phrases[0]]
+    courant = ""
+    for phrase in phrases[1:]:
+        if courant and len(courant) + len(phrase) > taille:
+            morceaux.append(courant)
+            courant = phrase
+        else:
+            courant = f"{courant} {phrase}".strip()
+    if courant:
+        morceaux.append(courant)
+    return morceaux
 
 
 def _dire_sapi(texte):
@@ -428,6 +493,16 @@ def type_arret(texte):
     if any(m in plat for m in MOTS_FIN):
         return "fin"
     return None
+
+
+def _est_parole_utilisateur(texte):
+    """Vrai si un extrait entendu pendant que Jarvis parle est bien TA voix (au
+    moins 2 vrais mots) et pas l'echo de sa propre phrase capte par le micro."""
+    mots = [m for m in re.findall(r"\w+", sans_accents(texte).lower()) if len(m) > 2]
+    if len(mots) < 2:
+        return False
+    echo = set(re.findall(r"\w+", sans_accents(_TEXTE_EN_COURS).lower()))
+    return sum(m in echo for m in mots) / len(mots) < 0.5
 
 
 def _est_oui(texte):
@@ -672,6 +747,19 @@ def _repondre_route_prioritaire_commune(historique):
     return texte
 
 
+_OUTILS_REPONSE_DIRECTE = {
+    "launch_app", "ouvrir_application", "lancer_spotify", "browser_open",
+    "controler_media",
+}
+_CONNECTEURS_ETAPES = re.compile(
+    r"\b(et|puis|ensuite|apres|après|pour|avant)\b", re.IGNORECASE)
+
+
+def _demande_multi_etapes(question):
+    """Vrai si la phrase semble enchainer plusieurs actions (« ouvre X et ... »)."""
+    return bool(_CONNECTEURS_ETAPES.search(str(question or "")))
+
+
 def repondre(historique):
     """Interroge le LLM actif et boucle sur les appels d'outils jusqu'a la reponse.
 
@@ -770,6 +858,22 @@ def repondre(historique):
             resultats = _executer_outils(reponse.content)
             historique.append({"role": "user", "content": resultats})
 
+            # Action simple et demande en une etape (« ouvre WhatsApp ») : le
+            # resultat de l'outil suffit comme reponse, on evite un aller-retour
+            # LLM complet (~1 s) juste pour reformuler « c'est ouvert ».
+            if (noms and all(n in _OUTILS_REPONSE_DIRECTE for n in noms)
+                    and not _demande_multi_etapes(question)
+                    and registre.annonce_en_attente() is None):
+                if fil_accuse:
+                    fil_accuse.join()
+                texte = " ".join(str(r.get("content", "")) for r in resultats).strip()
+                texte = (texte[:1].upper() + texte[1:]) if texte else "C'est fait."
+                historique.append({"role": "assistant", "content": texte})
+                _hud("etat", "parole")
+                if not _INTERRUPTION.is_set():
+                    dire(texte)
+                return texte
+
             annonce = registre.annonce_en_attente()
             if annonce:
                 if fil_accuse:
@@ -835,7 +939,14 @@ def _ajouter_dll_nvidia():
 
 
 def charger_whisper():
-    """Charge Whisper sur GPU si possible, sinon sur CPU."""
+    """Charge la transcription : API OpenAI (transcription.moteur: openai),
+    sinon Whisper local sur GPU si possible, sinon sur CPU."""
+    if config.reglage("transcription.moteur", "local") == "openai":
+        from core.stt import TranscripteurOpenAI
+        modele = TranscripteurOpenAI()
+        print(f"Transcription via l'API OpenAI ({modele.modele}).")
+        return modele
+
     _ajouter_dll_nvidia()
 
     try:
@@ -858,6 +969,24 @@ def charger_whisper():
 
 
 # ---------------------------------------------------------------- principal
+
+
+def _resoudre_micro(reglage):
+    """audio.micro peut etre un index, un nom, ou une LISTE de preferences
+    (ex. ["JBL Windows WASAPI", null]) : on prend le 1er micro present qui
+    s'ouvre vraiment ; null = micro par defaut de Windows."""
+    choix = reglage if isinstance(reglage, list) else [reglage]
+    for candidat in choix:
+        try:
+            if candidat is not None:
+                sd.check_input_settings(device=candidat, channels=1)
+            nom = sd.query_devices(candidat, "input")["name"]
+            print(f"[audio] micro : {nom}")
+            LOG.info("micro utilise : %s", nom)
+            return candidat
+        except Exception as e:
+            LOG.info("micro %r indisponible : %s", candidat, e)
+    return None
 
 
 def _choisir_taux_capture(device):
@@ -894,7 +1023,10 @@ def lire_bloc(flux):
     """Lit un bloc du micro et renvoie ~80 ms d'audio 16 kHz mono float32,
     en rééchantillonnant si le micro ne capture pas nativement en 16 kHz."""
     bloc, _ = flux.read(BLOC_CAPTURE)
-    return _vers_16k(bloc.flatten())
+    bloc = _vers_16k(bloc.flatten())
+    if _GAIN != 1.0:                       # gain auto (micro faible), cf. boucle de veille
+        bloc = np.clip(bloc * _GAIN, -1.0, 1.0)
+    return bloc
 
 
 def _calibrer_seuils(flux, secondes=1.0):
@@ -920,7 +1052,7 @@ def _calibrer_seuils(flux, secondes=1.0):
     return seuil_silence, seuil_parole
 
 
-def capturer(flux, tampon, duree_min=0.6, attente_debut=None):
+def capturer(flux, tampon, duree_min=0.6, attente_debut=None, ignorer_debut=0.0):
     """Enregistre depuis le micro jusqu'au silence. Renvoie l'audio ou None.
 
     duree_min : durée minimale (s) en dessous de laquelle on considère qu'il n'y
@@ -928,7 +1060,10 @@ def capturer(flux, tampon, duree_min=0.6, attente_debut=None):
     attente_debut : temps laissé pour COMMENCER à parler avant d'abandonner (par
     défaut SILENCE_FIN). Plus long pour une confirmation (laisser le temps de
     répondre « oui/non »). Une fois la parole commencée, la fin reste sur
-    SILENCE_FIN de silence."""
+    SILENCE_FIN de silence.
+    ignorer_debut : apres le mot d'activation, le micro entend encore la fin de
+    « Jarvis » et le bip ; ces premieres secondes ne comptent pas comme le debut
+    de ta question (sinon une petite pause apres le bip coupait l'ecoute)."""
     morceaux = list(tampon)
     debut = time.time()
     dernier_son = time.time()
@@ -940,7 +1075,7 @@ def capturer(flux, tampon, duree_min=0.6, attente_debut=None):
         morceaux.append(bloc)
         _hud("niveau", _niv_hud(bloc))
 
-        if niveau(bloc) > SEUIL_SILENCE:
+        if niveau(bloc) > SEUIL_SILENCE and time.time() - debut >= ignorer_debut:
             dernier_son = time.time()
             a_parle = True
         # Avant de parler : on patiente jusqu'a seuil_debut. Apres : fin de phrase
@@ -1006,6 +1141,10 @@ def repondre_en_ecoutant(historique, flux, reveil, whisper):
     # entend aussi l'enceinte : on suit en continu le niveau de reference (l'echo de
     # Jarvis) et on ne reagit que si tu parles nettement PLUS FORT que cet echo. On
     # transcrit alors seulement TON extrait (pas les 2 s dominees par la voix de Jarvis).
+    global _DEBUT_QUESTION
+    # mode "parole" : n'importe quelle phrase dite par-dessus coupe Jarvis (comme
+    # ChatGPT/Gemini en vocal) ; mode "mots" : seulement "stop", "attends"...
+    couper_sur_parole = config.reglage("interruption.mode", "mots") == "parole"
     facteur = float(config.reglage("interruption.facteur", 1.8))
     seuil_min = float(config.reglage("interruption.seuil", SEUIL_PAROLE_SUR))
     blocs_requis = int(config.reglage("interruption.blocs", BLOCS_AVANT_VERIF))
@@ -1090,6 +1229,13 @@ def repondre_en_ecoutant(historique, flux, reveil, whisper):
                 action = "Je t'ecoute" if relancer else "Compris"
                 print(f"  [micro] {action} : {dit}")
                 break
+            dit_net = nettoyer(dit) if dit else ""
+            if couper_sur_parole and dit_net and _est_parole_utilisateur(dit_net):
+                couper_parole()
+                interrompu, relancer = True, True
+                _DEBUT_QUESTION = dit_net     # tes premiers mots ne sont pas perdus
+                print(f"  [micro] Je t'ecoute : {dit_net}")
+                break
 
     thread.join(timeout=10)
     reveil.reset()
@@ -1143,10 +1289,20 @@ def _tronquer(historique):
 
 def traiter(audio, whisper, historique, flux, reveil):
     """Transcrit, repond, parle. Renvoie True si on doit enchainer (relance)."""
+    global _DEBUT_QUESTION
     debut_stt = time.monotonic()
-    segments, _ = whisper.transcribe(audio, language="fr", beam_size=5)
-    question = nettoyer(" ".join(s.text for s in segments).strip())
-    LOG.info("latence STT %.3fs", time.monotonic() - debut_stt)
+    brut = ""
+    if audio is not None:
+        segments, _ = whisper.transcribe(audio, language="fr", beam_size=5)
+        brut = " ".join(s.text for s in segments).strip()
+        LOG.info("latence STT %.3fs", time.monotonic() - debut_stt)
+    question = nettoyer(brut)
+    if _DEBUT_QUESTION:                   # mots dits en coupant Jarvis
+        question = f"{_DEBUT_QUESTION} {question}".strip()
+        _DEBUT_QUESTION = ""
+    LOG.info("entendu : %r -> question : %r", brut, question)
+    global _T_QUESTION
+    _T_QUESTION = debut_stt
 
     if not question or len(question) < 3:
         print("  (rien compris)\n")
@@ -1169,6 +1325,7 @@ def traiter(audio, whisper, historique, flux, reveil):
             _hud("etat", "parole")
             dire(texte)
 
+    LOG.info("reponse : %r", texte)
     _hud("dire_jarvis", texte)
     _afficher_overlay(texte)
     _hud_status()
@@ -1238,6 +1395,28 @@ def _installer_raccourci_micro():
         print(f"Raccourci mute micro : {combo}")
     except Exception:
         LOG.exception("micro: raccourci clavier")
+    parler = config.reglage("audio.raccourci_parler", "ctrl+alt+j")
+    if parler:
+        try:
+            keyboard.add_hotkey(parler, _PARLER.set)
+            print(f"Raccourci parler (sans 'Hey Jarvis') : {parler}")
+        except Exception:
+            LOG.exception("micro: raccourci parler")
+
+
+def charger_wake_word():
+    """Charge le modele de reveil (config wake_word.*). Force ONNX : tflite-runtime
+    n'existe pas pour Python 3.13 sous Windows. openWakeWord >= 0.5 accepte
+    inference_framework ; 0.4 est ONNX uniquement et prend un chemin de fichier."""
+    nom = config.reglage("wake_word.modele", "hey_jarvis")
+    framework = config.reglage("wake_word.inference_framework", "onnx")
+    dossier = Path(openwakeword.__file__).parent / "resources" / "models"
+    candidats = sorted(dossier.glob(f"{nom}*.onnx"))
+    chemin = str(candidats[-1]) if candidats else nom
+    try:
+        return WakeModel(wakeword_models=[chemin], inference_framework=framework)
+    except TypeError:
+        return WakeModel(wakeword_model_paths=[chemin])
 
 
 def main():
@@ -1257,9 +1436,7 @@ def main():
 
     reveil = None
     if not serveur_sans_peripheriques:
-        reveil = WakeModel(wakeword_model_paths=[str(
-            Path(openwakeword.__file__).parent / "resources" / "models" / "hey_jarvis_v0.1.onnx"
-        )])
+        reveil = charger_wake_word()
 
     whisper = charger_whisper()
 
@@ -1332,7 +1509,9 @@ def main():
         _hud("demarrer")
         _modele_hud = getattr(_fournisseur, "modele", "")
         _hud("config", f"{_fournisseur.nom} · {_modele_hud}" if _modele_hud
-             else _fournisseur.nom, f"whisper {MODELE_WHISPER}")
+             else _fournisseur.nom,
+             f"openai {whisper.modele}" if hasattr(whisper, "client")
+             else f"whisper {MODELE_WHISPER}")
         _hud_status()
         try:                               # part Hermes (tokens) au HUD, en fond
             from tools import deleguer_a_hermes as _dh
@@ -1357,7 +1536,8 @@ def main():
             print("\nAu revoir.")
         return
 
-    global CAPTURE_TAUX, BLOC_CAPTURE
+    global CAPTURE_TAUX, BLOC_CAPTURE, MICRO, _GAIN
+    MICRO = _resoudre_micro(MICRO)
     CAPTURE_TAUX = _choisir_taux_capture(MICRO)
     BLOC_CAPTURE = int(round(BLOC * CAPTURE_TAUX / TAUX))   # ~80 ms au taux de capture
     if CAPTURE_TAUX != TAUX:
@@ -1449,6 +1629,8 @@ def main():
 
     tampon = deque(maxlen=6)
     enchainer = False
+    _veille_stats = [0.0, 0.0, time.time()]   # volume max, score max, debut fenetre
+    _veille_env = [1e-4]                      # enveloppe du signal (gain auto du detecteur)
 
     try:
         while True:
@@ -1464,8 +1646,28 @@ def main():
                 _hud("etat", "veille")
                 _hud("niveau", _niv_hud(bloc))
 
+                # Gain automatique : un micro faible (ecouteurs Bluetooth en mode
+                # appel) donne une voix trop basse pour le detecteur ET pour la
+                # detection de fin de phrase. On suit l'enveloppe du signal BRUT en
+                # veille et on regle le gain applique par lire_bloc (fige ensuite
+                # pendant l'enregistrement de la question).
+                brut = float(np.abs(bloc).max()) / _GAIN
+                _veille_env[0] = max(_veille_env[0] * 0.995, brut, 1e-4)
+                _GAIN = min(_GAIN_MAX_REVEIL, max(1.0, 0.5 / _veille_env[0]))
                 scores = reveil.predict((bloc * 32767).astype(np.int16))
                 score_reveil = max(scores.values())
+                if _PARLER.is_set():             # raccourci clavier = "Hey Jarvis"
+                    _PARLER.clear()
+                    score_reveil = 1.0
+                # Mouchard : toutes les 5 s, si on a entendu quelque chose, note le
+                # volume et le meilleur score du mot d'activation (diagnostic micro).
+                _veille_stats[0] = max(_veille_stats[0], niveau(bloc))
+                _veille_stats[1] = max(_veille_stats[1], score_reveil)
+                if time.time() - _veille_stats[2] > 5:
+                    if _veille_stats[0] > SEUIL_SILENCE:
+                        LOG.info("veille : volume max %.4f | score 'Hey Jarvis' max %.3f (seuil %.2f)",
+                                 _veille_stats[0], _veille_stats[1], SEUIL_REVEIL)
+                    _veille_stats[:] = [0.0, 0.0, time.time()]
                 if score_reveil < SEUIL_REVEIL:
                     continue
                 reveil.reset()
@@ -1477,12 +1679,19 @@ def main():
 
             enchainer = False
             _hud("etat", "ecoute")
+            if not suite and config.reglage("hud.premier_plan_au_reveil", True):
+                _hud("montrer")
             if not suite:
                 print("  [micro] Oui ?")
                 bip()
 
-            audio = capturer(flux, tampon)
-            if audio is None:
+            if suite:
+                audio = capturer(flux, tampon)
+            else:
+                audio = capturer(
+                    flux, tampon, ignorer_debut=0.5,
+                    attente_debut=float(config.reglage("assistant.attente_question", 4.0)))
+            if audio is None and not _DEBUT_QUESTION:
                 print("  (rien entendu)\n")
                 continue
 

@@ -448,6 +448,78 @@ class _Serveur(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+_TITRE_FENETRE = "JARVIS · Reacteur arc"     # = <title> de hud.html
+
+
+def _navigateur_app():
+    """Edge ou Chrome, pour ouvrir le HUD dans sa propre fenetre (--app)."""
+    import os
+    for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", ""),
+                 os.environ.get("LOCALAPPDATA", "")):
+        for rel in (r"Microsoft\Edge\Application\msedge.exe",
+                    r"Google\Chrome\Application\chrome.exe"):
+            chemin = Path(base) / rel
+            if base and chemin.exists():
+                return str(chemin)
+    return None
+
+
+def _fenetre_hud():
+    """Handle de la fenetre dont le titre contient celui du HUD (0 si aucune)."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    trouve = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _):
+        if u.IsWindowVisible(hwnd):
+            n = u.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(hwnd, buf, n + 1)
+                if _TITRE_FENETRE in buf.value:
+                    trouve.append(hwnd)
+                    return False
+        return True
+
+    u.EnumWindows(_cb, 0)
+    return trouve[0] if trouve else 0
+
+
+def montrer():
+    """Ramene la fenetre du HUD au premier plan (au mot d'activation).
+
+    Si elle n'existe pas (onglet ferme, ou HUD dans un onglet inactif), ouvre le
+    HUD dans une fenetre dediee Edge/Chrome (--app) : son titre est alors fixe et
+    on la retrouve aux appels suivants. Windows uniquement ; erreurs avalees."""
+    import sys
+    if sys.platform != "win32" or _SERVEUR is None:
+        return
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        hwnd = _fenetre_hud()
+        if not hwnd:
+            import subprocess
+            nav = _navigateur_app()
+            url = f"http://127.0.0.1:{PORT}/"
+            if nav:
+                subprocess.Popen([nav, f"--app={url}", "--window-size=900,700"])
+            else:
+                webbrowser.open(url)
+            return
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)                     # SW_RESTORE
+        # Windows refuse le premier plan a un processus en arriere-plan : un appui
+        # simule sur Alt leve cette restriction (technique classique).
+        u.keybd_event(0x12, 0, 0, 0)
+        u.keybd_event(0x12, 0, 2, 0)
+        u.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
 def demarrer(ouvrir=True):
     """Lance le serveur dans un thread daemon et ouvre le navigateur.
 
